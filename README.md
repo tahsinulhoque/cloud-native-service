@@ -6,6 +6,135 @@ A production-oriented Python FastAPI application built as part of a DevOps Engin
 
 ---
 
+## Architecture – End-to-End Workflow
+
+The following diagram illustrates the implemented CI/CD workflow, AWS staging deployment, local Kubernetes deployment, observability stack, and Linux system-health automation.
+
+![Cloud Native Service Architecture](docs/architecture/architecture.png)
+
+
+## Design Decisions
+
+- **FastAPI:** Selected for lightweight API development and automatic API documentation.
+- **Multi-stage Docker build:** Separates build-time dependencies from the runtime image.
+- **Non-root execution:** Reduces container-level privileges.
+- **Structured JSON logging:** Makes application logs easier to process and analyze.
+- **Prometheus metrics:** Provides a standard format for application monitoring.
+- **Terraform:** Enables repeatable and version-controlled infrastructure provisioning.
+- **S3 Remote State:** Provides centralized Terraform state storage with state locking.
+- **Environment configuration:** Reuses the same Terraform resources for staging and production by changing input variables rather than maintaining duplicate infrastructure code.
+- **IAM Instance Profile:** Avoids static AWS credentials on EC2.
+- **CloudWatch Logs:** Centralizes application logs with a defined retention period.
+- **Alpine vs Distroless:** Alpine provides a small image with basic shell utilities that simplify troubleshooting. Distroless offers a smaller runtime attack surface but makes debugging more difficult. The project uses a multi-stage Docker build and a minimal runtime image to balance image size, security and operational simplicity. 
+- **EC2 vs ECS vs EKS:** EC2 was selected for direct control over the host and a straightforward deployment model. ECS would reduce container orchestration overhead, while EKS would provide managed Kubernetes but introduce additional operational complexity and cost. Kubernetes manifests are also included to demonstrate container orchestration.
+- **Image tagging:** Images use version tags and commit-based tags to support traceability and rollback. Mutable tags such as `latest` should not be used as the only production deployment reference.
+- **Secrets management:** Local credentials are kept in an ignored `.env` file. Production secrets should be stored in AWS Secrets Manager or Systems Manager Parameter Store rather than committed to Git.
+- **Log labels:** Only low-cardinality fields such as `level` are used as Loki labels. Request-specific fields such as `path`, `method` and `status_code` are kept as structured metadata to avoid excessive label cardinality.
+
+## Deployment & Rollback Strategy
+
+### Release flow
+
+1. A pull request triggers code linting, unit tests, coverage reporting, Hadolint, ShellCheck, image build, and Trivy scanning.
+2. A push to `main` triggers a multi-architecture image build with layer caching.
+3. The image is tagged with the commit SHA and semantic version and pushed to Docker Hub.
+4. The deployment workflow assumes the AWS deployment role through GitHub OIDC.
+5. GitHub Actions uses SSM to run the deployment script on the EC2 staging instance.
+6. The script pulls the commit-SHA image, preserves the previous container, starts the new container, and checks `/health`.
+7. If the health check succeeds, the previous container is removed. If the deployment or health check fails, the script restores and starts the previous container.
+
+The current deployment target is the staging EC2 environment. A production release should use the same reviewed process with production-specific Terraform variables, IAM scope, secrets, approvals, and an explicitly selected production target. Production infrastructure was not applied during this assessment.
+
+### Rollback
+
+The EC2 deployment script keeps the previous container until the new container passes its health check. On failure it removes the failed container, renames the backup container to the application name, and starts it again. The rollback test was intentionally triggered using a failing health-check path; the SSM output recorded the rollback and the application health endpoint was subsequently verified as healthy.
+
+For Kubernetes, the previous Deployment revision can be restored with:
+
+```powershell
+kubectl rollout undo deployment/cloud-native-service
+kubectl rollout status deployment/cloud-native-service
+```
+
+Always verify the running image and readiness of the replicas after rollback.
+
+
+## AWS Staging Cleanup
+
+The staging deployment and automatic rollback
+were successfully tested using AWS EC2 and
+AWS Systems Manager (SSM).
+
+After completing the deployment tests and
+capturing the required evidence, all 15
+staging AWS resources were successfully
+destroyed to avoid ongoing infrastructure costs.
+
+The deployment workflow is retained in the
+repository. Re-running deployment requires
+reprovisioning the staging infrastructure and
+the GitHub Actions OIDC IAM role.
+
+Deployment and rollback evidence is available
+under `docs/screenshots/ci_cd/`.
+
+
+## Security Considerations
+
+Implemented controls and operational practices include:
+
+- **Container security:** The application container runs as a non-root user. The Kubernetes workload uses a non-root security context, disables privilege escalation, and uses a read-only root filesystem.
+- **Image security:** Hadolint and ShellCheck validate container and shell configuration. Trivy scans built images and the CI gate fails on CRITICAL vulnerabilities.
+- **AWS authentication:** GitHub Actions assumes a dedicated IAM role through OIDC; no long-lived AWS access keys are required for deployment. The EC2 instance uses an IAM instance profile for Systems Manager and CloudWatch Logs.
+- **IAM scope:** The GitHub Actions role is restricted by repository/branch OIDC trust conditions and grants the SSM actions required for the deployment target. The EC2 role uses the Systems Manager managed policy and a CloudWatch Logs write policy.
+- **Network exposure:** The EC2 security group allows HTTP on port 80 and restricts SSH to a trusted `/32` CIDR. The observability stack exposes Grafana only to the host; the other monitoring services communicate over the internal Docker network.
+- **Terraform state:** Terraform state is stored in an encrypted S3 backend with S3 native lockfile support. State and plan files must not be committed to Git.
+- **Secrets management:** GitHub credentials and tokens are stored as Actions secrets; non-sensitive deployment settings are Actions variables. Local Grafana credentials are supplied through `.env`, which is excluded from Git. `.env.example` contains placeholders only. Production secrets should use AWS Secrets Manager or Systems Manager Parameter Store.
+- **Kubernetes secrets:** Do not commit plaintext credentials in Kubernetes Secret manifests. Create sensitive values securely at deployment time or integrate an external secrets manager.
+- **Logging:** Application logs are sent to CloudWatch in AWS and collected through Alloy/Loki in the local observability stack. Loki labels are kept low-cardinality; request-specific fields remain structured metadata.
+
+## AWS Cost Estimation
+
+The following is a rough monthly estimate for a small production deployment in **US West (Oregon), us-west-2**, based on the Terraform configuration.
+
+**Assumptions:** One Linux EC2 `t3.micro` instance running 24/7 for approximately 730 hours per month, with a 20 GB gp3 EBS volume and one public IPv4 address.
+
+| AWS Resource | Estimated Monthly Cost (USD) |
+|---|---:|
+| EC2 t3.micro (On-Demand) | $7.59 |
+| EBS gp3 storage (20 GB, assumed) | $1.60 |
+| Public IPv4 address | $3.65 |
+| **Estimated baseline total** | **$12.84** |
+
+Additional charges may apply for:
+- CloudWatch log ingestion and storage.
+- Outbound data transfer.
+- Additional storage or AWS services.
+- CPU credit charges if the T3 instance operates in Unlimited mode above its earned credits.
+
+This is an indicative estimate, not a guaranteed AWS bill. Actual costs depend on usage, configuration, pricing changes and applicable Free Tier benefits.
+
+The staging infrastructure was deployed and tested successfully. Destroy the staging application resources after the final evidence review; the S3 Terraform state backend is retained, so its storage and request charges may continue.
+
+
+## What I Would Improve With More Time
+
+- Add more application integration and failure-mode tests.
+- Add an explicit release approval gate and stronger coordination so deployment starts only after the matching commit-SHA image is published.
+- Add automated Terraform policy checks and drift detection.
+- Integrate production secrets with AWS Secrets Manager or Systems Manager Parameter Store.
+- Extend monitoring with Alertmanager routing and distributed tracing.
+- Optimize AWS costs and add budget alerts.
+- Deploy the Kubernetes workload to Amazon EKS with production-grade ingress, autoscaling, and IAM integration.
+- Add image signing and SBOM generation to the CI pipeline.
+
+## AI Tool Usage
+
+AI tools were used as development assistance for implementation guidance, troubleshooting, documentation, and technical explanations.
+
+All submitted code, configurations, and infrastructure decisions are reviewed and validated by the candidate, who is responsible for understanding the implementation.
+
+
 ## Project Overview
 
 Cloud Native Service is a lightweight REST API designed to demonstrate an end-to-end DevOps workflow, from application development and containerization to automated deployment and infrastructure management.
@@ -39,61 +168,6 @@ The project focuses on:
 | Orchestration | Kubernetes with Kind (implemented and tested) |
 | Version Control | Git & GitHub |
 
-## Project Structure
-
-```text
-cloud-native-service/
-│
-├── app/
-│   ├── __init__.py
-│   ├── main.py
-│   ├── config.py
-│   └── logging_config.py
-│
-├── tests/
-│   └── test_app.py
-│
-├── terraform/
-│   ├── *.tf                  # VPC, EC2, IAM, OIDC, security, backend, outputs
-│   ├── bootstrap.sh
-│   └── environments/         # Environment variable files, if used
-│
-├── docs/
-│   ├── architecture/
-│   │   └── architecture.png
-│   └── screenshots/
-│       └── ci_cd/             # CI, deployment, health-check and rollback evidence
-│
-├── .github/
-│   └── workflows/
-│
-├── k8s/
-│   ├── deployment.yaml
-│   ├── service.yaml
-│   ├── configmap.yaml
-│   ├── secret.yaml
-│   └── hpa.yaml
-│
-├── monitoring/
-│   ├── prometheus/
-│   ├── grafana/
-│   ├── loki/
-│   └── alloy/
-│
-├── scripts/
-│   ├── system_health.sh
-│   └── system_health.cron
-│
-├── Dockerfile
-├── docker-compose.yml
-├── docker-compose.monitoring.yml
-├── .env.example
-├── .dockerignore
-├── .gitignore
-├── requirements.txt
-├── requirements-dev.txt
-└── README.md
-```
 
 ---
 
@@ -277,53 +351,6 @@ Terraform is used to provision and manage the AWS infrastructure required to dep
 
 The same Terraform configuration supports staging and production through the `environment` variable and environment-specific input values. The assessment deployment used the default Terraform workspace with `environment=staging`; separate named Terraform workspaces are not required for this configuration.
 
-## Architecture Overview
-
-```text
-                    Terraform
-                        |
-                        v
-                 AWS Infrastructure
-                        |
-          +-------------+-------------+
-          |                           |
-          v                           v
-       Custom VPC                 IAM Role
-          |                           |
-          v                           v
-    Public Subnet              Instance Profile
-          |
-          v
-      EC2 Instance
-          |
-          v
-    Docker Installation
-          |
-          v
-   Application Container
-          |
-          v
-      HTTP :80
-          |
-          v
-      /health
-
-Application Container Logs
-          |
-          v
-    CloudWatch Logs
-          |
-          v
-   7-Day Log Retention
-
-Terraform State
-          |
-          v
-    Amazon S3 Backend
-          |
-          v
-       State Locking
-```
 
 ## AWS Infrastructure Components
 
@@ -1008,133 +1035,6 @@ crontab -e
 The script records each execution in `health_log.txt`.
 
 
-## Architecture – End-to-End Workflow
-
-The following diagram illustrates the implemented CI/CD workflow, AWS staging deployment, local Kubernetes deployment, observability stack, and Linux system-health automation.
-
-![Cloud Native Service Architecture](docs/architecture/architecture.png)
-
-
-## Design Decisions
-
-- **FastAPI:** Selected for lightweight API development and automatic API documentation.
-- **Multi-stage Docker build:** Separates build-time dependencies from the runtime image.
-- **Non-root execution:** Reduces container-level privileges.
-- **Structured JSON logging:** Makes application logs easier to process and analyze.
-- **Prometheus metrics:** Provides a standard format for application monitoring.
-- **Terraform:** Enables repeatable and version-controlled infrastructure provisioning.
-- **S3 Remote State:** Provides centralized Terraform state storage with state locking.
-- **Environment configuration:** Reuses the same Terraform resources for staging and production by changing input variables rather than maintaining duplicate infrastructure code.
-- **IAM Instance Profile:** Avoids static AWS credentials on EC2.
-- **CloudWatch Logs:** Centralizes application logs with a defined retention period.
-- **Alpine vs Distroless:** Alpine provides a small image with basic shell utilities that simplify troubleshooting. Distroless offers a smaller runtime attack surface but makes debugging more difficult. The project uses a multi-stage Docker build and a minimal runtime image to balance image size, security and operational simplicity. 
-- **EC2 vs ECS vs EKS:** EC2 was selected for direct control over the host and a straightforward deployment model. ECS would reduce container orchestration overhead, while EKS would provide managed Kubernetes but introduce additional operational complexity and cost. Kubernetes manifests are also included to demonstrate container orchestration.
-- **Image tagging:** Images use version tags and commit-based tags to support traceability and rollback. Mutable tags such as `latest` should not be used as the only production deployment reference.
-- **Secrets management:** Local credentials are kept in an ignored `.env` file. Production secrets should be stored in AWS Secrets Manager or Systems Manager Parameter Store rather than committed to Git.
-- **Log labels:** Only low-cardinality fields such as `level` are used as Loki labels. Request-specific fields such as `path`, `method` and `status_code` are kept as structured metadata to avoid excessive label cardinality.
-
-## Deployment & Rollback Strategy
-
-### Release flow
-
-1. A pull request triggers code linting, unit tests, coverage reporting, Hadolint, ShellCheck, image build, and Trivy scanning.
-2. A push to `main` triggers a multi-architecture image build with layer caching.
-3. The image is tagged with the commit SHA and semantic version and pushed to Docker Hub.
-4. The deployment workflow assumes the AWS deployment role through GitHub OIDC.
-5. GitHub Actions uses SSM to run the deployment script on the EC2 staging instance.
-6. The script pulls the commit-SHA image, preserves the previous container, starts the new container, and checks `/health`.
-7. If the health check succeeds, the previous container is removed. If the deployment or health check fails, the script restores and starts the previous container.
-
-The current deployment target is the staging EC2 environment. A production release should use the same reviewed process with production-specific Terraform variables, IAM scope, secrets, approvals, and an explicitly selected production target. Production infrastructure was not applied during this assessment.
-
-### Rollback
-
-The EC2 deployment script keeps the previous container until the new container passes its health check. On failure it removes the failed container, renames the backup container to the application name, and starts it again. The rollback test was intentionally triggered using a failing health-check path; the SSM output recorded the rollback and the application health endpoint was subsequently verified as healthy.
-
-For Kubernetes, the previous Deployment revision can be restored with:
-
-```powershell
-kubectl rollout undo deployment/cloud-native-service
-kubectl rollout status deployment/cloud-native-service
-```
-
-Always verify the running image and readiness of the replicas after rollback.
-
-
-## AWS Staging Cleanup
-
-The staging deployment and automatic rollback
-were successfully tested using AWS EC2 and
-AWS Systems Manager (SSM).
-
-After completing the deployment tests and
-capturing the required evidence, all 15
-staging AWS resources were successfully
-destroyed to avoid ongoing infrastructure costs.
-
-The deployment workflow is retained in the
-repository. Re-running deployment requires
-reprovisioning the staging infrastructure and
-the GitHub Actions OIDC IAM role.
-
-Deployment and rollback evidence is available
-under `docs/screenshots/ci_cd/`.
-
-
-## Security Considerations
-
-Implemented controls and operational practices include:
-
-- **Container security:** The application container runs as a non-root user. The Kubernetes workload uses a non-root security context, disables privilege escalation, and uses a read-only root filesystem.
-- **Image security:** Hadolint and ShellCheck validate container and shell configuration. Trivy scans built images and the CI gate fails on CRITICAL vulnerabilities.
-- **AWS authentication:** GitHub Actions assumes a dedicated IAM role through OIDC; no long-lived AWS access keys are required for deployment. The EC2 instance uses an IAM instance profile for Systems Manager and CloudWatch Logs.
-- **IAM scope:** The GitHub Actions role is restricted by repository/branch OIDC trust conditions and grants the SSM actions required for the deployment target. The EC2 role uses the Systems Manager managed policy and a CloudWatch Logs write policy.
-- **Network exposure:** The EC2 security group allows HTTP on port 80 and restricts SSH to a trusted `/32` CIDR. The observability stack exposes Grafana only to the host; the other monitoring services communicate over the internal Docker network.
-- **Terraform state:** Terraform state is stored in an encrypted S3 backend with S3 native lockfile support. State and plan files must not be committed to Git.
-- **Secrets management:** GitHub credentials and tokens are stored as Actions secrets; non-sensitive deployment settings are Actions variables. Local Grafana credentials are supplied through `.env`, which is excluded from Git. `.env.example` contains placeholders only. Production secrets should use AWS Secrets Manager or Systems Manager Parameter Store.
-- **Kubernetes secrets:** Do not commit plaintext credentials in Kubernetes Secret manifests. Create sensitive values securely at deployment time or integrate an external secrets manager.
-- **Logging:** Application logs are sent to CloudWatch in AWS and collected through Alloy/Loki in the local observability stack. Loki labels are kept low-cardinality; request-specific fields remain structured metadata.
-
-## AWS Cost Estimation
-
-The following is a rough monthly estimate for a small production deployment in **US West (Oregon), us-west-2**, based on the Terraform configuration.
-
-**Assumptions:** One Linux EC2 `t3.micro` instance running 24/7 for approximately 730 hours per month, with a 20 GB gp3 EBS volume and one public IPv4 address.
-
-| AWS Resource | Estimated Monthly Cost (USD) |
-|---|---:|
-| EC2 t3.micro (On-Demand) | $7.59 |
-| EBS gp3 storage (20 GB, assumed) | $1.60 |
-| Public IPv4 address | $3.65 |
-| **Estimated baseline total** | **$12.84** |
-
-Additional charges may apply for:
-- CloudWatch log ingestion and storage.
-- Outbound data transfer.
-- Additional storage or AWS services.
-- CPU credit charges if the T3 instance operates in Unlimited mode above its earned credits.
-
-This is an indicative estimate, not a guaranteed AWS bill. Actual costs depend on usage, configuration, pricing changes and applicable Free Tier benefits.
-
-The staging infrastructure was deployed and tested successfully. Destroy the staging application resources after the final evidence review; the S3 Terraform state backend is retained, so its storage and request charges may continue.
-
-
-## What I Would Improve With More Time
-
-- Add more application integration and failure-mode tests.
-- Add an explicit release approval gate and stronger coordination so deployment starts only after the matching commit-SHA image is published.
-- Add automated Terraform policy checks and drift detection.
-- Integrate production secrets with AWS Secrets Manager or Systems Manager Parameter Store.
-- Extend monitoring with Alertmanager routing and distributed tracing.
-- Optimize AWS costs and add budget alerts.
-- Deploy the Kubernetes workload to Amazon EKS with production-grade ingress, autoscaling, and IAM integration.
-- Add image signing and SBOM generation to the CI pipeline.
-
-## AI Tool Usage
-
-AI tools were used as development assistance for implementation guidance, troubleshooting, documentation, and technical explanations.
-
-All submitted code, configurations, and infrastructure decisions are reviewed and validated by the candidate, who is responsible for understanding the implementation.
 
 ---
 
@@ -1152,3 +1052,61 @@ All submitted code, configurations, and infrastructure decisions are reviewed an
 GitHub: https://github.com/tahsinulhoque
 
 Project Repository: https://github.com/tahsinulhoque/cloud-native-service
+
+---
+
+## Project Structure
+
+```text
+cloud-native-service/
+│
+├── app/
+│   ├── __init__.py
+│   ├── main.py
+│   ├── config.py
+│   └── logging_config.py
+│
+├── tests/
+│   └── test_app.py
+│
+├── terraform/
+│   ├── *.tf                  # VPC, EC2, IAM, OIDC, security, backend, outputs
+│   ├── bootstrap.sh
+│   └── environments/         # Environment variable files, if used
+│
+├── docs/
+│   ├── architecture/
+│   │   └── architecture.png
+│   └── screenshots/
+│       └── ci_cd/             # CI, deployment, health-check and rollback evidence
+│
+├── .github/
+│   └── workflows/
+│
+├── k8s/
+│   ├── deployment.yaml
+│   ├── service.yaml
+│   ├── configmap.yaml
+│   ├── secret.yaml
+│   └── hpa.yaml
+│
+├── monitoring/
+│   ├── prometheus/
+│   ├── grafana/
+│   ├── loki/
+│   └── alloy/
+│
+├── scripts/
+│   ├── system_health.sh
+│   └── system_health.cron
+│
+├── Dockerfile
+├── docker-compose.yml
+├── docker-compose.monitoring.yml
+├── .env.example
+├── .dockerignore
+├── .gitignore
+├── requirements.txt
+├── requirements-dev.txt
+└── README.md
+```
